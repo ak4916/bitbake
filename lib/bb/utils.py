@@ -16,8 +16,7 @@ import bb.msg
 import multiprocessing
 import fcntl
 import importlib
-import importlib.machinery
-import importlib.util
+from importlib import machinery
 import itertools
 import subprocess
 import glob
@@ -27,7 +26,6 @@ import errno
 import signal
 import collections
 import copy
-import ctypes
 from subprocess import getstatusoutput
 from contextlib import contextmanager
 from ctypes import cdll
@@ -131,7 +129,6 @@ def vercmp(ta, tb):
     return r
 
 def vercmp_string(a, b):
-    """ Split version strings and compare them """
     ta = split_version(a)
     tb = split_version(b)
     return vercmp(ta, tb)
@@ -250,12 +247,6 @@ def explode_dep_versions2(s, *, sort=True):
     return r
 
 def explode_dep_versions(s):
-    """
-    Take an RDEPENDS style string of format:
-    "DEPEND1 (optional version) DEPEND2 (optional version) ..."
-    skip null value and items appeared in dependency string multiple times
-    and return a dictionary of dependencies and versions.
-    """
     r = explode_dep_versions2(s)
     for d in r:
         if not r[d]:
@@ -381,7 +372,7 @@ def _print_exception(t, value, tb, realfile, text, context):
 
         error.append("Exception: %s" % ''.join(exception))
 
-        # If the exception is from spawning a task, let's be helpful and display
+        # If the exception is from spwaning a task, let's be helpful and display
         # the output (which hopefully includes stderr).
         if isinstance(value, subprocess.CalledProcessError) and value.output:
             error.append("Subprocess output:")
@@ -402,7 +393,7 @@ def better_exec(code, context, text = None, realfile = "<code>", pythonexception
         code = better_compile(code, realfile, realfile)
     try:
         exec(code, get_context(), context)
-    except (bb.BBHandledException, bb.parse.SkipRecipe, bb.data_smart.ExpansionError, bb.process.ExecutionError):
+    except (bb.BBHandledException, bb.parse.SkipRecipe, bb.data_smart.ExpansionError):
         # Error already shown so passthrough, no need for traceback
         raise
     except Exception as e:
@@ -411,8 +402,8 @@ def better_exec(code, context, text = None, realfile = "<code>", pythonexception
         (t, value, tb) = sys.exc_info()
         try:
             _print_exception(t, value, tb, realfile, text, context)
-        except Exception as e2:
-            logger.error("Exception handler error: %s" % str(e2))
+        except Exception as e:
+            logger.error("Exception handler error: %s" % str(e))
 
         e = bb.BBHandledException(e)
         raise e
@@ -429,20 +420,32 @@ def better_eval(source, locals, extraglobals = None):
     return eval(source, ctx, locals)
 
 @contextmanager
-def fileslocked(files, *args, **kwargs):
+def fileslocked(files):
     """Context manager for locking and unlocking file locks."""
     locks = []
     if files:
         for lockfile in files:
-            l = bb.utils.lockfile(lockfile, *args, **kwargs)
-            if l is not None:
-                locks.append(l)
+            locks.append(bb.utils.lockfile(lockfile))
 
     try:
         yield
     finally:
         for lock in locks:
             bb.utils.unlockfile(lock)
+
+@contextmanager
+def timeout(seconds):
+    def timeout_handler(signum, frame):
+        pass
+
+    original_handler = signal.signal(signal.SIGALRM, timeout_handler)
+
+    try:
+        signal.alarm(seconds)
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, original_handler)
 
 def lockfile(name, shared=False, retry=True, block=False):
     """
@@ -455,15 +458,8 @@ def lockfile(name, shared=False, retry=True, block=False):
     consider the possibility of sending a signal to the process to break
     out - at which point you want block=True rather than retry=True.
     """
-    basename = os.path.basename(name)
-    if len(basename) > 255:
-        root, ext = os.path.splitext(basename)
-        basename = root[:255 - len(ext)] + ext
-
     dirname = os.path.dirname(name)
     mkdirhier(dirname)
-
-    name = os.path.join(dirname, basename)
 
     if not os.access(dirname, os.W_OK):
         logger.error("Unable to acquire lock '%s', directory is not writable",
@@ -498,7 +494,7 @@ def lockfile(name, shared=False, retry=True, block=False):
                     return lf
             lf.close()
         except OSError as e:
-            if e.errno == errno.EACCES or e.errno == errno.ENAMETOOLONG:
+            if e.errno == errno.EACCES:
                 logger.error("Unable to acquire lock '%s', %s",
                              e.strerror, name)
                 sys.exit(1)
@@ -543,7 +539,7 @@ def md5_file(filename):
     Return the hex string representation of the MD5 checksum of filename.
     """
     import hashlib
-    return _hasher(hashlib.new('MD5', usedforsecurity=False), filename)
+    return _hasher(hashlib.md5(), filename)
 
 def sha256_file(filename):
     """
@@ -584,6 +580,7 @@ def preserved_envvars_exported():
         'PATH',
         'PWD',
         'SHELL',
+        'TERM',
         'USER',
         'LC_ALL',
         'BBSERVER',
@@ -594,8 +591,8 @@ def preserved_envvars():
     v = [
         'BBPATH',
         'BB_PRESERVE_ENV',
-        'BB_ENV_PASSTHROUGH',
-        'BB_ENV_PASSTHROUGH_ADDITIONS',
+        'BB_ENV_WHITELIST',
+        'BB_ENV_EXTRAWHITE',
     ]
     return v + preserved_envvars_exported()
 
@@ -620,28 +617,27 @@ def filter_environment(good_vars):
     os.environ["LC_ALL"] = "en_US.UTF-8"
 
     if removed_vars:
-        rm_vars = ", ".join(removed_vars.keys())
-        logger.debug(1, f"Removed the following variables from the environment: {rm_vars}")
+        logger.debug(1, "Removed the following variables from the environment: %s", ", ".join(removed_vars.keys()))
 
     return removed_vars
 
 def approved_variables():
     """
-    Determine and return the list of variables which are approved
+    Determine and return the list of whitelisted variables which are approved
     to remain in the environment.
     """
     if 'BB_PRESERVE_ENV' in os.environ:
         return os.environ.keys()
     approved = []
-    if 'BB_ENV_PASSTHROUGH' in os.environ:
-        approved = os.environ['BB_ENV_PASSTHROUGH'].split()
-        approved.extend(['BB_ENV_PASSTHROUGH'])
+    if 'BB_ENV_WHITELIST' in os.environ:
+        approved = os.environ['BB_ENV_WHITELIST'].split()
+        approved.extend(['BB_ENV_WHITELIST'])
     else:
         approved = preserved_envvars()
-    if 'BB_ENV_PASSTHROUGH_ADDITIONS' in os.environ:
-        approved.extend(os.environ['BB_ENV_PASSTHROUGH_ADDITIONS'].split())
-        if 'BB_ENV_PASSTHROUGH_ADDITIONS' not in approved:
-            approved.extend(['BB_ENV_PASSTHROUGH_ADDITIONS'])
+    if 'BB_ENV_EXTRAWHITE' in os.environ:
+        approved.extend(os.environ['BB_ENV_EXTRAWHITE'].split())
+        if 'BB_ENV_EXTRAWHITE' not in approved:
+            approved.extend(['BB_ENV_EXTRAWHITE'])
     return approved
 
 def clean_environment():
@@ -711,7 +707,7 @@ def remove(path, recurse=False, ionice=False):
                 raise
 
 def prunedir(topdir, ionice=False):
-    """ Delete everything reachable from the directory named in 'topdir'. """
+    # Delete everything reachable from the directory named in 'topdir'.
     # CAUTION:  This is dangerous!
     if _check_unsafe_delete_path(topdir):
         raise Exception('bb.utils.prunedir: called with dangerous path "%s", refusing to delete!' % topdir)
@@ -722,10 +718,8 @@ def prunedir(topdir, ionice=False):
 # but thats possibly insane and suffixes is probably going to be small
 #
 def prune_suffix(var, suffixes, d):
-    """ 
-    See if var ends with any of the suffixes listed and
-    remove it if found 
-    """
+    # See if var ends with any of the suffixes listed and
+    # remove it if found
     for suffix in suffixes:
         if suffix and var.endswith(suffix):
             return var[:-len(suffix)]
@@ -794,7 +788,7 @@ def movefile(src, dest, newmtime = None, sstat = None):
 
     if sstat[stat.ST_DEV] == dstat[stat.ST_DEV]:
         try:
-            bb.utils.rename(src, destpath)
+            os.rename(src, destpath)
             renamefailed = 0
         except Exception as e:
             if e.errno != errno.EXDEV:
@@ -808,7 +802,7 @@ def movefile(src, dest, newmtime = None, sstat = None):
         if stat.S_ISREG(sstat[stat.ST_MODE]):
             try: # For safety copy then move it over.
                 shutil.copyfile(src, destpath + "#new")
-                bb.utils.rename(destpath + "#new", destpath)
+                os.rename(destpath + "#new", destpath)
                 didcopy = 1
             except Exception as e:
                 print('movefile: copy', src, '->', dest, 'failed.', e)
@@ -886,7 +880,7 @@ def copyfile(src, dest, newmtime = None, sstat = None):
 
             # For safety copy then move it over.
             shutil.copyfile(src, dest + "#new")
-            bb.utils.rename(dest + "#new", dest)
+            os.rename(dest + "#new", dest)
         except Exception as e:
             logger.warning("copyfile: copy %s to %s failed (%s)" % (src, dest, e))
             return False
@@ -965,22 +959,7 @@ def which(path, item, direction = 0, history = False, executable=False):
         return "", hist
     return ""
 
-@contextmanager
-def umask(new_mask):
-    """
-    Context manager to set the umask to a specific mask, and restore it afterwards.
-    """
-    current_mask = os.umask(new_mask)
-    try:
-        yield
-    finally:
-        os.umask(current_mask)
-
 def to_boolean(string, default=None):
-    """ 
-    Check input string and return boolean value True/False/None
-    depending upon the checks 
-    """
     if not string:
         return default
 
@@ -1024,23 +1003,6 @@ def contains(variable, checkvalues, truevalue, falsevalue, d):
     return falsevalue
 
 def contains_any(variable, checkvalues, truevalue, falsevalue, d):
-    """Check if a variable contains any values specified.
-
-    Arguments:
-
-    variable -- the variable name. This will be fetched and expanded (using
-    d.getVar(variable)) and then split into a set().
-
-    checkvalues -- if this is a string it is split on whitespace into a set(),
-    otherwise coerced directly into a set().
-
-    truevalue -- the value to return if checkvalues is a subset of variable.
-
-    falsevalue -- the value to return if variable is empty or if checkvalues is
-    not a subset of variable.
-
-    d -- the data store.
-    """
     val = d.getVar(variable)
     if not val:
         return falsevalue
@@ -1124,20 +1086,21 @@ def process_profilelog(fn, pout = None):
     # Either call with a list of filenames and set pout or a filename and optionally pout.
     if not pout:
         pout = fn + '.processed'
+    pout = open(pout, 'w')
+   
+    import pstats
+    if isinstance(fn, list):
+        p = pstats.Stats(*fn, stream=pout)
+    else:
+        p = pstats.Stats(fn, stream=pout)
+    p.sort_stats('time')
+    p.print_stats()
+    p.print_callers()
+    p.sort_stats('cumulative')
+    p.print_stats()
 
-    with open(pout, 'w') as pout:
-        import pstats
-        if isinstance(fn, list):
-            p = pstats.Stats(*fn, stream=pout)
-        else:
-            p = pstats.Stats(fn, stream=pout)
-        p.sort_stats('time')
-        p.print_stats()
-        p.print_callers()
-        p.sort_stats('cumulative')
-        p.print_stats()
-
-        pout.flush()
+    pout.flush()
+    pout.close()  
 
 #
 # Was present to work around multiprocessing pool bugs in python < 2.7.3
@@ -1190,7 +1153,7 @@ def edit_metadata(meta_lines, variables, varfunc, match_overrides=False):
         variables: a list of variable names to look for. Functions
             may also be specified, but must be specified with '()' at
             the end of the name. Note that the function doesn't have
-            any intrinsic understanding of :append, :prepend, :remove,
+            any intrinsic understanding of _append, _prepend, _remove,
             or overrides, so these are considered as part of the name.
             These values go into a regular expression, so regular
             expression syntax is allowed.
@@ -1510,19 +1473,13 @@ def edit_bblayers_conf(bblayers_conf, add, remove, edit_cb=None):
 
     return (notadded, notremoved)
 
-def get_collection_res(d):
+
+def get_file_layer(filename, d):
+    """Determine the collection (as defined by a layer's layer.conf file) containing the specified file"""
     collections = (d.getVar('BBFILE_COLLECTIONS') or '').split()
     collection_res = {}
     for collection in collections:
         collection_res[collection] = d.getVar('BBFILE_PATTERN_%s' % collection) or ''
-
-    return collection_res
-
-
-def get_file_layer(filename, d, collection_res={}):
-    """Determine the collection (as defined by a layer's layer.conf file) containing the specified file"""
-    if not collection_res:
-        collection_res = get_collection_res(d)
 
     def path_to_layer(path):
         # Use longest path so we handle nested layers
@@ -1535,13 +1492,12 @@ def get_file_layer(filename, d, collection_res={}):
         return match
 
     result = None
-    bbfiles = (d.getVar('BBFILES_PRIORITIZED') or '').split()
+    bbfiles = (d.getVar('BBFILES') or '').split()
     bbfilesmatch = False
     for bbfilesentry in bbfiles:
-        if fnmatch.fnmatchcase(filename, bbfilesentry):
+        if fnmatch.fnmatch(filename, bbfilesentry):
             bbfilesmatch = True
             result = path_to_layer(bbfilesentry)
-            break
 
     if not bbfilesmatch:
         # Probably a bbclass
@@ -1602,67 +1558,35 @@ def set_process_name(name):
     except:
         pass
 
-def disable_network(uid=None, gid=None):
-    """
-    Disable networking in the current process if the kernel supports it, else
-    just return after logging to debug. To do this we need to create a new user
-    namespace, then map back to the original uid/gid.
-    """
-    libc = ctypes.CDLL('libc.so.6')
-
-    # From sched.h
-    # New user namespace
-    CLONE_NEWUSER = 0x10000000
-    # New network namespace
-    CLONE_NEWNET = 0x40000000
-
-    if uid is None:
-        uid = os.getuid()
-    if gid is None:
-        gid = os.getgid()
-
-    ret = libc.unshare(CLONE_NEWNET | CLONE_NEWUSER)
-    if ret != 0:
-        logger.debug("System doesn't suport disabling network without admin privs")
-        return
-    with open("/proc/self/uid_map", "w") as f:
-        f.write("%s %s 1" % (uid, uid))
-    with open("/proc/self/setgroups", "w") as f:
-        f.write("deny")
-    with open("/proc/self/gid_map", "w") as f:
-        f.write("%s %s 1" % (gid, gid))
-
+# export common proxies variables from datastore to environment
 def export_proxies(d):
-    """ export common proxies variables from datastore to environment """
+    import os
 
     variables = ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY',
                     'ftp_proxy', 'FTP_PROXY', 'no_proxy', 'NO_PROXY',
-                    'GIT_PROXY_COMMAND', 'SSL_CERT_FILE', 'SSL_CERT_DIR']
+                    'GIT_PROXY_COMMAND']
     exported = False
 
-    origenv = d.getVar("BB_ORIGENV")
-
-    for name in variables:
-        value = d.getVar(name)
-        if not value and origenv:
-            value = origenv.getVar(name)
-        if value:
-            os.environ[name] = value
+    for v in variables:
+        if v in os.environ.keys():
             exported = True
+        else:
+            v_proxy = d.getVar(v)
+            if v_proxy is not None:
+                os.environ[v] = v_proxy
+                exported = True
 
     return exported
 
 
 def load_plugins(logger, plugins, pluginpath):
     def load_plugin(name):
-        logger.debug('Loading plugin %s' % name)
+        logger.debug(1, 'Loading plugin %s' % name)
         spec = importlib.machinery.PathFinder.find_spec(name, path=[pluginpath] )
         if spec:
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
+            return spec.loader.load_module()
 
-    logger.debug('Loading plugins from %s...' % pluginpath)
+    logger.debug(1, 'Loading plugins from %s...' % pluginpath)
 
     expanded = (glob.glob(os.path.join(pluginpath, '*' + ext))
                 for ext in python_extensions)
@@ -1713,47 +1637,3 @@ def is_semver(version):
         return False
 
     return True
-
-# Wrapper around os.rename which can handle cross device problems
-# e.g. from container filesystems
-def rename(src, dst):
-    try:
-        os.rename(src, dst)
-    except OSError as err:
-        if err.errno == 18:
-            # Invalid cross-device link error
-            shutil.move(src, dst)
-        else:
-            raise err
-
-@contextmanager
-def environment(**envvars):
-    """
-    Context manager to selectively update the environment with the specified mapping.
-    """
-    backup = dict(os.environ)
-    try:
-        os.environ.update(envvars)
-        yield
-    finally:
-        for var in envvars:
-            if var in backup:
-                os.environ[var] = backup[var]
-            elif var in os.environ:
-                del os.environ[var]
-
-def is_local_uid(uid=''):
-    """
-    Check whether uid is a local one or not.
-    Can't use pwd module since it gets all UIDs, not local ones only.
-    """
-    if not uid:
-        uid = os.getuid()
-    with open('/etc/passwd', 'r') as f:
-        for line in f:
-            line_split = line.split(':')
-            if len(line_split) < 3:
-                continue
-            if str(uid) == line_split[2]:
-                return True
-    return False
