@@ -429,7 +429,7 @@ class BBCooker:
         self.bbfile_config_priorities = []
         for mc in self.databuilder.mcdata:
             self.handleCollections(self.databuilder.mcdata[mc].getVar("BBFILE_COLLECTIONS"), mc)
- 
+
         self.parsecache_valid = False
 
     def updateConfigOpts(self, options, environment, cmdline):
