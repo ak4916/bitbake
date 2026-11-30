@@ -403,7 +403,7 @@ class CommandsSync:
             realfn, _, mc = bb.cache.virtualfn2realfn(vfn)
             return (-command.cooker.collections[mc].calc_bbfile_priority(realfn), vfn)
 
-        skipdict = OrderedDict(sorted(command.cooker.skiplist.items(), key=sortkey))                               
+        skipdict = OrderedDict(sorted(command.cooker.skiplist.items(), key=sortkey))
         return list(skipdict.items())
     getSkippedRecipes.readonly = True
 

@@ -1124,7 +1124,7 @@ class BBCooker:
             for c in collection_list:
                 bb.debug(1,'Processing %s in collection list' % (c))
 
-                # Get collection priority if defined explicitly 
+                # Get collection priority if defined explicitly
                 priority = self.databuilder.mcdata[mc].getVar("BBFILE_PRIORITY_%s" % c)
                 if priority:
                     try:
@@ -2025,7 +2025,7 @@ class CookerParser(object):
         self.willparse = set()
         for mc in self.cooker.multiconfigs:
             for filename in self.mcfilelist[mc]:
-                appends = self.cooker.collections[mc].get_file_appends(filename)            
+                appends = self.cooker.collections[mc].get_file_appends(filename)
                 if not self.bb_caches[mc].cacheValid(filename, appends):
                     self.willparse.add((mc, self.bb_caches[mc], filename, appends))
                 else:

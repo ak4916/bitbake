@@ -358,7 +358,7 @@ class CookerDataBuilder(object):
                 # We may have been called with cwd somewhere else so reset TOPDIR
                 data.setVar("TOPDIR", os.path.dirname(os.path.dirname(layerconf)))
 
-            data = parse_config_file(layerconf, data)       
+            data = parse_config_file(layerconf, data)
 
             layers = (data.getVar('BBLAYERS') or "").split()
             broken_layers = []
